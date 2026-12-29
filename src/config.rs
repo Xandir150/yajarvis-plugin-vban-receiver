@@ -24,6 +24,7 @@ pub struct VbanConfig {
     pub volume_mode: VolumeMode,
     pub gain_pct: u16,
     pub jitter_ms: u16,
+    pub alsa_buffer_ms: u16,
     pub idle_timeout_s: u16,
     pub auto_resample: bool,
     pub mono_to_stereo: bool,
@@ -39,6 +40,7 @@ impl Default for VbanConfig {
             volume_mode: VolumeMode::Station,
             gain_pct: 100,
             jitter_ms: 40,
+            alsa_buffer_ms: 60,
             idle_timeout_s: 3,
             auto_resample: true,
             mono_to_stereo: true,
@@ -79,6 +81,9 @@ impl VbanConfig {
         }
         if let Some(v) = map.get("jitter_ms").and_then(as_u64) {
             cfg.jitter_ms = v.clamp(10, 200) as u16;
+        }
+        if let Some(v) = map.get("alsa_buffer_ms").and_then(as_u64) {
+            cfg.alsa_buffer_ms = v.clamp(20, 300) as u16;
         }
         if let Some(v) = map.get("idle_timeout_s").and_then(as_u64) {
             cfg.idle_timeout_s = v.clamp(1, 30) as u16;
@@ -140,6 +145,7 @@ mod tests {
             "allowed_ip": "192.168.2.50",
             "gain": 250,
             "jitter_ms": 5,
+            "alsa_buffer_ms": 500,
             "idle_timeout_s": 0,
             "auto_resample": false,
             "mono_to_stereo": true
@@ -153,6 +159,7 @@ mod tests {
         assert_eq!(cfg.volume_mode, VolumeMode::Station);
         assert_eq!(cfg.effective_gain_pct(), 100);
         assert_eq!(cfg.jitter_ms, 10);
+        assert_eq!(cfg.alsa_buffer_ms, 300);
         assert_eq!(cfg.idle_timeout_s, 1);
         assert!(!cfg.auto_resample);
         assert!(cfg.mono_to_stereo);

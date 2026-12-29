@@ -24,6 +24,7 @@ Rust `api: 2` (`min_core: 0.11.3`) plugin that receives VBAN Audio UDP packets a
 | `volume_mode` | `select` (`station` / `vban`) | `"station"` | Аудио |
 | `gain` | `range` (`0..150%`, step `5`) | `100` | Аудио |
 | `jitter_ms` | `range` (`10..200 ms`, step `5`) | `40` | Аудио |
+| `alsa_buffer_ms` | `range` (`20..300 ms`, step `10`) | `60` | Аудио |
 | `idle_timeout_s` | `number` (`1..30 s`) | `3` | Аудио |
 | `auto_resample` | `bool` | `true` | Совместимость |
 | `mono_to_stereo` | `bool` | `true` | Совместимость |
@@ -50,3 +51,71 @@ For `armv7`, install `armv7-unknown-linux-musleabihf` + matching cross-linker, t
 - `UDP bind error`: another process uses port `6980` -> change `listen_port` in the web settings card.
 - `No audio`: verify sender targets station IP, matching `stream_name`, subprotocol Audio (`0x00`), codec PCM (`0x00`).
 - `music.pcm` rejected: ensure station runs YaJarvis `>= 0.11.3`.
+
+## Low-Latency & Desync Fix (Ping / Delay)
+
+If audio lags behind the PC or desyncs after brief pauses/spikes, check the full delay chain (network is rarely the main culprit):
+
+| Layer | Cause | Typical delay |
+| --- | --- | --- |
+| `aplay` in `src/receiver.rs` | No `--buffer-time` / `--period-time` (ALSA defaults to ~500 ms buffer) | `250–500 ms` |
+| Station ALSA `dmix` (`/etc/asound.conf`) | `rate 96000`, `buffer_size 15360`, `period_size 1920` + `speexrate_medium` (`48k -> 96k`) | `~160 ms` (+ resampler) |
+| Plugin prebuffer (`jitter_ms`) | Default `40 ms` + `PREFERRED_CHUNK_BYTES` (`20 ms`) | `40–60 ms` |
+| Wi-Fi (`2.4 GHz`) | Channel contention jitter (e.g. `1–9 ms` spikes) | `1–10 ms` |
+| Sender (Voicemeeter VBAN) | `Net Quality` / sample rate mismatch / large audio engine buffer | `10–200+ ms` |
+
+### 1. Diagnostics (read-only)
+
+From PC:
+
+```powershell
+ping -n 20 <station-ip>
+```
+
+On the station (`ssh -p 2222 root@<station-ip>`):
+
+```sh
+iw dev wlan0 link
+iw dev wlan0 get power_save
+grep -i 1B44 /proc/net/udp
+head -n 40 /proc/asound/card0/pcm0p/sub0/hw_params /proc/asound/card0/pcm0p/sub0/status
+tail -n 30 /tmp/jarvisd/jarvisd.log
+```
+
+Look for:
+- `underrun!!!` in `/tmp/jarvisd/jarvisd.log` (ALSA starves and can drift out of sync).
+- `buffer_size` / `period_size` in `hw_params` (delay in ms = `buffer_size / rate * 1000`).
+- `rx_queue` (4th colon-delimited hex column in `/proc/net/udp`) staying `> 0`.
+- `Power save: on` or `2.4 GHz` link with high jitter.
+
+### 2. Plugin & `aplay` Fix (biggest win)
+
+1. In the web settings card, lower **`jitter_ms`** to `15–25 ms` (raise only if packets drop/crackle).
+2. In `src/receiver.rs` (`AlsaPlayer::ensure_started`), pass explicit low-latency flags to `aplay` instead of using the ~500 ms default:
+   ```rust
+   cmd.arg("-q")
+       .arg("-f").arg("S16_LE")
+       .arg("-r").arg(TARGET_SAMPLE_RATE.to_string())
+       .arg("-c").arg("2")
+       .arg("-t").arg("raw")
+       .arg("--buffer-time=60000")   // 60 ms max ALSA buffer (try 40000–80000)
+       .arg("--period-time=15000");  // 15 ms period
+   ```
+   Also lower `PREFERRED_CHUNK_BYTES` from `3_840` (20 ms) to `1_920` (10 ms) if CPU allows, and consider resetting/draining `pcm_buf` if it grows beyond `2–3 * prebuffer_bytes` to prevent sticky desync after stalls.
+3. Optional: if no multiroom/EQ/BT routing is needed, bypass the per-chunk `music.pcm` Base64 RPC overhead in `src/receiver.rs` when `volume_mode == "station"` (note: `volume_mode == "vban"` still needs `music.pcm` for `music.volume` lease).
+
+### 3. Station OS / ALSA & Wi-Fi Fix
+
+- **Disable Wi-Fi power save** (if `on`): `iw dev wlan0 set power_save off`.
+- **Use 5 GHz SSID** if the router and station support it (reduces jitter from ~`3–9 ms` on 2.4 GHz down to `1–2 ms`).
+- **ALSA `dmix` buffer** (`/etc/asound.conf`, back up first; affects all station audio including maind/voice):
+  - Default on Yandex Station Midi is `rate 96000`, `buffer_size 15360` (160 ms), `period_size 1920` (20 ms).
+  - Lowering `buffer_size` to `7680` (80 ms) or `3840` (40 ms) with `period_size 960` (10 ms) cuts hardware latency proportionally. Test carefully for crackles/underruns.
+  - Note: `rate_converter "speexrate_medium"` converts `48 kHz -> 96 kHz`. Matching output to `96 kHz` (if supported by sender and plugin) removes resampling delay/CPU.
+
+### 4. Sender (PC / Voicemeeter) Fix
+
+- Set VBAN **Net Quality** to **`Fast`** (or **`Optimal`** if dropouts appear).
+- Match sample rate to **`48000 Hz`**, **`16-bit PCM`**, **`2 ch`** (avoids plugin resampling).
+- Keep the Voicemeeter bus/device buffer small (`256–512` samples at 48 kHz = `5–11 ms`).
+- Remember: in a multi-speaker setup (PC fronts + Station rear), add matching **delay/sync offset** on the faster output (Voicemeeter `System Settings -> Buffering / Delay`) so all speakers arrive in phase.

@@ -20,9 +20,11 @@ use tokio::{
 };
 
 const APLAY_BIN: &str = "/usr/bin/aplay";
+const APLAY_PERIOD_US: u32 = 20_000; // Matches Station Midi dmix period (1920 @ 96 kHz = 20 ms).
 
 struct AlsaPlayer {
     device: Option<String>,
+    buffer_us: u32,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
 }
@@ -31,20 +33,29 @@ impl AlsaPlayer {
     fn new() -> Self {
         Self {
             device: None,
+            buffer_us: 60_000,
             child: None,
             stdin: None,
         }
     }
 
-    fn ensure_started(&mut self, device: Option<&str>) -> Result<&mut ChildStdin, String> {
+    async fn ensure_started(
+        &mut self,
+        device: Option<&str>,
+        buffer_us: u32,
+    ) -> Result<&mut ChildStdin, String> {
         let exited = self
             .child
             .as_mut()
             .and_then(|c| c.try_wait().ok())
             .flatten()
             .is_some();
-        if self.stdin.is_none() || exited || self.device.as_deref() != device {
-            self.stop_sync();
+        if self.stdin.is_none()
+            || exited
+            || self.device.as_deref() != device
+            || self.buffer_us != buffer_us
+        {
+            self.stop().await;
             let mut cmd = Command::new(APLAY_BIN);
             cmd.arg("-q")
                 .arg("-f")
@@ -54,7 +65,9 @@ impl AlsaPlayer {
                 .arg("-c")
                 .arg("2")
                 .arg("-t")
-                .arg("raw");
+                .arg("raw")
+                .arg(format!("--buffer-time={buffer_us}"))
+                .arg(format!("--period-time={APLAY_PERIOD_US}"));
             if let Some(dev) = device.filter(|d| !d.is_empty()) {
                 cmd.arg("-D").arg(dev);
             }
@@ -70,21 +83,29 @@ impl AlsaPlayer {
                 .take()
                 .ok_or_else(|| "aplay stdin unavailable".to_string())?;
             eprintln!(
-                "[vban-receiver] started {APLAY_BIN} (device: {})",
-                device.unwrap_or("default")
+                "[vban-receiver] started {APLAY_BIN} (device: {}, buffer: {}ms, period: {}ms)",
+                device.unwrap_or("default"),
+                buffer_us / 1000,
+                APLAY_PERIOD_US / 1000,
             );
             self.device = device.map(str::to_owned);
+            self.buffer_us = buffer_us;
             self.child = Some(child);
             self.stdin = Some(stdin);
         }
         Ok(self.stdin.as_mut().unwrap())
     }
 
-    async fn write_pcm(&mut self, device: Option<&str>, pcm: &[u8]) -> Result<(), String> {
+    async fn write_pcm(
+        &mut self,
+        device: Option<&str>,
+        buffer_us: u32,
+        pcm: &[u8],
+    ) -> Result<(), String> {
         if pcm.is_empty() {
             return Ok(());
         }
-        let stdin = self.ensure_started(device)?;
+        let stdin = self.ensure_started(device, buffer_us).await?;
         if let Err(err) = stdin.write_all(pcm).await {
             self.stop().await;
             return Err(format!("aplay write failed: {err}"));
@@ -103,7 +124,13 @@ impl AlsaPlayer {
     async fn stop(&mut self) {
         self.stdin = None;
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
+            // Let aplay close ALSA/dmix cleanly before resorting to SIGKILL.
+            if tokio::time::timeout(Duration::from_millis(250), child.wait())
+                .await
+                .is_err()
+            {
+                let _ = child.kill().await;
+            }
         }
         self.device = None;
     }
@@ -132,10 +159,29 @@ fn select_output_pcm(resp: &Value, source: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Drops oldest stereo PCM16 frames when `pcm_buf` exceeds `max_bytes`
+/// to prevent sticky latency/desync after stalls or underruns.
+fn trim_stale_pcm(pcm_buf: &mut Vec<u8>, max_bytes: usize, keep_bytes: usize) -> usize {
+    let max_aligned = max_bytes & !3;
+    if max_aligned == 0 || pcm_buf.len() <= max_aligned {
+        return 0;
+    }
+    let keep_aligned = (keep_bytes & !3).min(max_aligned);
+    let drop_bytes = (pcm_buf.len() - keep_aligned) & !3;
+    if drop_bytes > 0 {
+        pcm_buf.drain(..drop_bytes);
+    }
+    drop_bytes
+}
+
+fn aplay_buffer_us(alsa_buffer_ms: u16) -> u32 {
+    (alsa_buffer_ms as u32).clamp(20, 300) * 1000
+}
+
 /// 23_040 raw bytes * 4 / 3 = 30_720 Base64 chars (YaJarvis `music.pcm` limit).
 const MAX_PCM_CHUNK_BYTES: usize = 23_040;
-/// Preferred chunk size (~20 ms of 48 kHz stereo PCM16 LE = 3_840 bytes).
-const PREFERRED_CHUNK_BYTES: usize = 3_840;
+/// Preferred chunk size (~10 ms of 48 kHz stereo PCM16 LE = 1_920 bytes).
+const PREFERRED_CHUNK_BYTES: usize = 1_920;
 const BYTES_PER_MS_48K_STEREO: usize = (TARGET_SAMPLE_RATE as usize * 4) / 1000;
 
 #[derive(Debug, Clone, Default)]
@@ -288,7 +334,8 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                                 if let Ok(resp) = host.music_pcm("", false, false, 100).await {
                                     if let Some(tail) = select_output_pcm(&resp, &[]) {
                                         let dev = resp["device"].as_str();
-                                        let _ = player.write_pcm(dev, &tail).await;
+                                        let buf_us = aplay_buffer_us(cur_cfg.alsa_buffer_ms);
+                                        let _ = player.write_pcm(dev, buf_us, &tail).await;
                                     }
                                 }
                                 player.stop().await;
@@ -357,11 +404,24 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                     let prebuffer_bytes = (cur_cfg.jitter_ms as usize)
                         .saturating_mul(BYTES_PER_MS_48K_STEREO)
                         .min(MAX_PCM_CHUNK_BYTES);
+                    let max_buf_bytes = prebuffer_bytes
+                        .max(PREFERRED_CHUNK_BYTES)
+                        .saturating_mul(3)
+                        .clamp(PREFERRED_CHUNK_BYTES * 2, MAX_PCM_CHUNK_BYTES);
+                    let dropped = trim_stale_pcm(
+                        &mut pcm_buf,
+                        max_buf_bytes,
+                        prebuffer_bytes.max(PREFERRED_CHUNK_BYTES),
+                    );
+                    if dropped > 0 {
+                        state.stats.lock().unwrap().packets_dropped += 1;
+                    }
                     let threshold = if !stream_active {
                         prebuffer_bytes.max(PREFERRED_CHUNK_BYTES)
                     } else {
                         PREFERRED_CHUNK_BYTES
                     };
+                    let buf_us = aplay_buffer_us(cur_cfg.alsa_buffer_ms);
 
                     while pcm_buf.len() >= threshold || pcm_buf.len() >= MAX_PCM_CHUNK_BYTES {
                         let send_len = (pcm_buf.len().min(MAX_PCM_CHUNK_BYTES)) & !3;
@@ -375,7 +435,7 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                             Ok(resp) => {
                                 if let Some(out_pcm) = select_output_pcm(&resp, &chunk) {
                                     let dev = resp["device"].as_str();
-                                    if let Err(err) = player.write_pcm(dev, &out_pcm).await {
+                                    if let Err(err) = player.write_pcm(dev, buf_us, &out_pcm).await {
                                         let mut st = state.stats.lock().unwrap();
                                         st.last_error = err;
                                     }
@@ -424,5 +484,25 @@ mod tests {
             select_output_pcm(&json!({"active": true, "pcm": b64}), &src),
             Some(processed)
         );
+    }
+
+    #[test]
+    fn trim_stale_pcm_drops_oldest_aligned_frames() {
+        let mut buf: Vec<u8> = (0u8..40).collect(); // 10 stereo S16 frames
+        assert_eq!(trim_stale_pcm(&mut buf, 40, 16), 0);
+        let dropped = trim_stale_pcm(&mut buf, 32, 16);
+        assert_eq!(dropped, 24);
+        assert_eq!(buf.len(), 16);
+        assert_eq!(buf[0], 24);
+        assert_eq!(buf.len() % 4, 0);
+    }
+
+    #[test]
+    fn aplay_buffer_us_clamps_to_safe_bounds() {
+        assert_eq!(aplay_buffer_us(5), 20_000);
+        assert_eq!(aplay_buffer_us(40), 40_000);
+        assert_eq!(aplay_buffer_us(60), 60_000);
+        assert_eq!(aplay_buffer_us(120), 120_000);
+        assert_eq!(aplay_buffer_us(500), 300_000);
     }
 }

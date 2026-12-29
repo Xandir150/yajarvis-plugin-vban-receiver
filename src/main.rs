@@ -70,9 +70,9 @@ impl VbanPlugin {
                 "label": "Пакеты / потери",
                 "value": format!("{} / {}", st.packets_rx, st.packets_dropped),
                 "hint": if st.last_sender.is_empty() {
-                    format!("{vol_label} · Буфер: {} ms", cfg.jitter_ms)
+                    format!("{vol_label} · Буфер: {}/{} ms", cfg.jitter_ms, cfg.alsa_buffer_ms)
                 } else {
-                    format!("От: {} · {vol_label}", st.last_sender)
+                    format!("От: {} · {vol_label} · ALSA {} ms", st.last_sender, cfg.alsa_buffer_ms)
                 }
             }),
             json!({
