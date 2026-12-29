@@ -3,7 +3,7 @@
 use crate::{
     config::{VbanConfig, VolumeMode},
     rpc::HostLink,
-    vban::{decode_to_pcm16_stereo_48k, parse_packet, TARGET_SAMPLE_RATE},
+    vban::{decode_to_pcm16_stereo_48k, parse_packet, upsample_2x_stereo_s16le, TARGET_SAMPLE_RATE},
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::Value;
@@ -24,7 +24,9 @@ const APLAY_PERIOD_US: u32 = 20_000; // Matches Station Midi dmix period (1920 @
 
 struct AlsaPlayer {
     device: Option<String>,
+    rate: u32,
     buffer_us: u32,
+    prev_frame: Option<[i16; 2]>,
     child: Option<Child>,
     stdin: Option<ChildStdin>,
 }
@@ -33,7 +35,9 @@ impl AlsaPlayer {
     fn new() -> Self {
         Self {
             device: None,
+            rate: 96_000,
             buffer_us: 60_000,
+            prev_frame: None,
             child: None,
             stdin: None,
         }
@@ -42,6 +46,7 @@ impl AlsaPlayer {
     async fn ensure_started(
         &mut self,
         device: Option<&str>,
+        rate: u32,
         buffer_us: u32,
     ) -> Result<&mut ChildStdin, String> {
         let exited = self
@@ -53,6 +58,7 @@ impl AlsaPlayer {
         if self.stdin.is_none()
             || exited
             || self.device.as_deref() != device
+            || self.rate != rate
             || self.buffer_us != buffer_us
         {
             self.stop().await;
@@ -61,7 +67,7 @@ impl AlsaPlayer {
                 .arg("-f")
                 .arg("S16_LE")
                 .arg("-r")
-                .arg(TARGET_SAMPLE_RATE.to_string())
+                .arg(rate.to_string())
                 .arg("-c")
                 .arg("2")
                 .arg("-t")
@@ -83,12 +89,14 @@ impl AlsaPlayer {
                 .take()
                 .ok_or_else(|| "aplay stdin unavailable".to_string())?;
             eprintln!(
-                "[vban-receiver] started {APLAY_BIN} (device: {}, buffer: {}ms, period: {}ms)",
+                "[vban-receiver] started {APLAY_BIN} (device: {}, rate: {}Hz, buffer: {}ms, period: {}ms)",
                 device.unwrap_or("default"),
+                rate,
                 buffer_us / 1000,
                 APLAY_PERIOD_US / 1000,
             );
             self.device = device.map(str::to_owned);
+            self.rate = rate;
             self.buffer_us = buffer_us;
             self.child = Some(child);
             self.stdin = Some(stdin);
@@ -99,14 +107,22 @@ impl AlsaPlayer {
     async fn write_pcm(
         &mut self,
         device: Option<&str>,
+        rate: u32,
         buffer_us: u32,
-        pcm: &[u8],
+        pcm_48k: &[u8],
     ) -> Result<(), String> {
-        if pcm.is_empty() {
+        if pcm_48k.is_empty() {
             return Ok(());
         }
-        let stdin = self.ensure_started(device, buffer_us).await?;
-        if let Err(err) = stdin.write_all(pcm).await {
+        let _ = self.ensure_started(device, rate, buffer_us).await?;
+        let out = if rate == 96_000 {
+            upsample_2x_stereo_s16le(pcm_48k, &mut self.prev_frame)
+        } else {
+            self.prev_frame = None;
+            pcm_48k.to_vec()
+        };
+        let stdin = self.stdin.as_mut().unwrap();
+        if let Err(err) = stdin.write_all(&out).await {
             self.stop().await;
             return Err(format!("aplay write failed: {err}"));
         }
@@ -115,6 +131,7 @@ impl AlsaPlayer {
 
     fn stop_sync(&mut self) {
         self.stdin = None;
+        self.prev_frame = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.start_kill();
         }
@@ -123,6 +140,7 @@ impl AlsaPlayer {
 
     async fn stop(&mut self) {
         self.stdin = None;
+        self.prev_frame = None;
         if let Some(mut child) = self.child.take() {
             // Let aplay close ALSA/dmix cleanly before resorting to SIGKILL.
             if tokio::time::timeout(Duration::from_millis(250), child.wait())
@@ -335,7 +353,9 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                                     if let Some(tail) = select_output_pcm(&resp, &[]) {
                                         let dev = resp["device"].as_str();
                                         let buf_us = aplay_buffer_us(cur_cfg.alsa_buffer_ms);
-                                        let _ = player.write_pcm(dev, buf_us, &tail).await;
+                                        let _ = player
+                                            .write_pcm(dev, cur_cfg.output_rate, buf_us, &tail)
+                                            .await;
                                     }
                                 }
                                 player.stop().await;
@@ -435,7 +455,10 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                             Ok(resp) => {
                                 if let Some(out_pcm) = select_output_pcm(&resp, &chunk) {
                                     let dev = resp["device"].as_str();
-                                    if let Err(err) = player.write_pcm(dev, buf_us, &out_pcm).await {
+                                    if let Err(err) = player
+                                        .write_pcm(dev, cur_cfg.output_rate, buf_us, &out_pcm)
+                                        .await
+                                    {
                                         let mut st = state.stats.lock().unwrap();
                                         st.last_error = err;
                                     }

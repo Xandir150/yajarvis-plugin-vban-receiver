@@ -168,6 +168,30 @@ pub fn decode_to_pcm16_stereo_48k(
     pcm
 }
 
+/// Seamless 2x linear upsampler from stereo PCM16 LE 48 kHz to 96 kHz.
+/// Avoids ALSA `speexrate_medium` buffering/group delay when Station dmix runs at 96 kHz.
+pub fn upsample_2x_stereo_s16le(pcm_48k: &[u8], prev_frame: &mut Option<[i16; 2]>) -> Vec<u8> {
+    let frames = pcm_48k.len() / 4;
+    if frames == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(frames * 8);
+    for i in 0..frames {
+        let base = i * 4;
+        let l = i16::from_le_bytes([pcm_48k[base], pcm_48k[base + 1]]);
+        let r = i16::from_le_bytes([pcm_48k[base + 2], pcm_48k[base + 3]]);
+        let [pl, pr] = prev_frame.unwrap_or([l, r]);
+        let ml = ((pl as i32 + l as i32) / 2) as i16;
+        let mr = ((pr as i32 + r as i32) / 2) as i16;
+        out.extend_from_slice(&ml.to_le_bytes());
+        out.extend_from_slice(&mr.to_le_bytes());
+        out.extend_from_slice(&l.to_le_bytes());
+        out.extend_from_slice(&r.to_le_bytes());
+        *prev_frame = Some([l, r]);
+    }
+    out
+}
+
 fn read_sample_f32(bytes: &[u8], format: SampleFormat) -> f32 {
     match format {
         SampleFormat::Byte8 => ((bytes[0] as i32) - 128) as f32 / 128.0,
@@ -258,5 +282,27 @@ mod tests {
         let l = i16::from_le_bytes([pcm[40], pcm[41]]);
         let r = i16::from_le_bytes([pcm[42], pcm[43]]);
         assert_eq!(l, r);
+    }
+
+    #[test]
+    fn upsample_2x_stereo_s16le_is_seamless_across_chunks() {
+        let chunk1: Vec<u8> = [0i16, 100, 100, 200]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let chunk2: Vec<u8> = [200i16, 300]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let mut prev = None;
+        let out1 = upsample_2x_stereo_s16le(&chunk1, &mut prev);
+        let out2 = upsample_2x_stereo_s16le(&chunk2, &mut prev);
+        let samples = |buf: &[u8]| -> Vec<i16> {
+            buf.chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+        assert_eq!(samples(&out1), vec![0, 100, 0, 100, 50, 150, 100, 200]);
+        assert_eq!(samples(&out2), vec![150, 250, 200, 300]);
     }
 }

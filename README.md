@@ -26,6 +26,7 @@ Rust `api: 2` (`min_core: 0.11.3`) plugin that receives VBAN Audio UDP packets a
 | `jitter_ms` | `range` (`10..200 ms`, step `5`) | `40` | Аудио |
 | `alsa_buffer_ms` | `range` (`20..300 ms`, step `10`) | `60` | Аудио |
 | `idle_timeout_s` | `number` (`1..30 s`) | `3` | Аудио |
+| `output_rate` | `select` (`48000` / `96000`) | `"96000"` | Совместимость |
 | `auto_resample` | `bool` | `true` | Совместимость |
 | `mono_to_stereo` | `bool` | `true` | Совместимость |
 

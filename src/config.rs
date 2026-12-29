@@ -26,6 +26,7 @@ pub struct VbanConfig {
     pub jitter_ms: u16,
     pub alsa_buffer_ms: u16,
     pub idle_timeout_s: u16,
+    pub output_rate: u32,
     pub auto_resample: bool,
     pub mono_to_stereo: bool,
 }
@@ -42,6 +43,7 @@ impl Default for VbanConfig {
             jitter_ms: 40,
             alsa_buffer_ms: 60,
             idle_timeout_s: 3,
+            output_rate: 96_000,
             auto_resample: true,
             mono_to_stereo: true,
         }
@@ -87,6 +89,9 @@ impl VbanConfig {
         }
         if let Some(v) = map.get("idle_timeout_s").and_then(as_u64) {
             cfg.idle_timeout_s = v.clamp(1, 30) as u16;
+        }
+        if let Some(v) = map.get("output_rate").and_then(as_u64) {
+            cfg.output_rate = if v == 48_000 { 48_000 } else { 96_000 };
         }
         if let Some(v) = map.get("auto_resample").and_then(as_bool) {
             cfg.auto_resample = v;
