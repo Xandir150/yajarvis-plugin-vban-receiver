@@ -1,0 +1,268 @@
+//! Async UDP VBAN receiver feeding YaJarvis core via `music.pcm`.
+
+use crate::{
+    config::{VbanConfig, VolumeMode},
+    rpc::HostLink,
+    vban::{decode_to_pcm16_stereo_48k, parse_packet, TARGET_SAMPLE_RATE},
+};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{net::UdpSocket, sync::watch};
+
+/// 23_040 raw bytes * 4 / 3 = 30_720 Base64 chars (YaJarvis `music.pcm` limit).
+const MAX_PCM_CHUNK_BYTES: usize = 23_040;
+/// Preferred chunk size (~20 ms of 48 kHz stereo PCM16 LE = 3_840 bytes).
+const PREFERRED_CHUNK_BYTES: usize = 3_840;
+const BYTES_PER_MS_48K_STEREO: usize = (TARGET_SAMPLE_RATE as usize * 4) / 1000;
+
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub listening: bool,
+    pub streaming: bool,
+    pub bind_port: u16,
+    pub packets_rx: u64,
+    pub packets_dropped: u64,
+    pub bytes_rx: u64,
+    pub chunks_sent: u64,
+    pub last_stream: String,
+    pub last_sender: String,
+    pub last_sample_rate: u32,
+    pub last_channels: usize,
+    pub last_error: String,
+    pub last_frame_counter: Option<u32>,
+}
+
+impl Stats {
+    pub fn reset_counters(&mut self) {
+        self.packets_rx = 0;
+        self.packets_dropped = 0;
+        self.bytes_rx = 0;
+        self.chunks_sent = 0;
+        self.last_frame_counter = None;
+    }
+}
+
+pub struct ReceiverState {
+    pub config: Mutex<VbanConfig>,
+    pub stats: Mutex<Stats>,
+    reload_tx: watch::Sender<u64>,
+    reload_rx: watch::Receiver<u64>,
+}
+
+impl ReceiverState {
+    pub fn new(initial: VbanConfig) -> Arc<Self> {
+        let (reload_tx, reload_rx) = watch::channel(0u64);
+        Arc::new(Self {
+            config: Mutex::new(initial),
+            stats: Mutex::new(Stats::default()),
+            reload_tx,
+            reload_rx,
+        })
+    }
+
+    pub fn trigger_reload(&self) {
+        let next = self.reload_tx.borrow().wrapping_add(1);
+        let _ = self.reload_tx.send(next);
+    }
+
+    pub fn snapshot_config(&self) -> VbanConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn snapshot_stats(&self) -> Stats {
+        self.stats.lock().unwrap().clone()
+    }
+
+    pub fn subscribe_reload(&self) -> watch::Receiver<u64> {
+        self.reload_rx.clone()
+    }
+}
+
+pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
+    let mut reload_rx = state.subscribe_reload();
+
+    loop {
+        let cfg = state.snapshot_config();
+        if !cfg.enabled {
+            {
+                let mut st = state.stats.lock().unwrap();
+                st.listening = false;
+                st.streaming = false;
+                st.bind_port = cfg.listen_port;
+                st.last_error.clear();
+            }
+            if reload_rx.changed().await.is_err() {
+                break;
+            }
+            continue;
+        }
+
+        let bind_addr = format!("0.0.0.0:{}", cfg.listen_port);
+        let socket = match UdpSocket::bind(&bind_addr).await {
+            Ok(sock) => {
+                let mut st = state.stats.lock().unwrap();
+                st.listening = true;
+                st.bind_port = cfg.listen_port;
+                st.last_error.clear();
+                eprintln!("[vban-receiver] listening on udp://{bind_addr}");
+                sock
+            }
+            Err(err) => {
+                let msg = format!("Ошибка bind {bind_addr}: {err}");
+                eprintln!("[vban-receiver] {msg}");
+                {
+                    let mut st = state.stats.lock().unwrap();
+                    st.listening = false;
+                    st.streaming = false;
+                    st.bind_port = cfg.listen_port;
+                    st.last_error = msg;
+                }
+                tokio::select! {
+                    res = reload_rx.changed() => {
+                        if res.is_err() { break; }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
+                continue;
+            }
+        };
+
+        let mut buf = vec![0u8; 2048];
+        let mut pcm_buf = Vec::<u8>::with_capacity(MAX_PCM_CHUNK_BYTES);
+        let mut stream_active = false;
+        let mut first_chunk = true;
+        let mut last_packet_at: Option<Instant> = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+
+        loop {
+            tokio::select! {
+                res = reload_rx.changed() => {
+                    if res.is_err() {
+                        if stream_active {
+                            let _ = host.music_pcm("", false, false, 100).await;
+                        }
+                        return;
+                    }
+                    let next_cfg = state.snapshot_config();
+                    if next_cfg.needs_socket_rebind(&cfg) {
+                        if stream_active {
+                            let _ = host.music_pcm("", false, false, 100).await;
+                        }
+                        let mut st = state.stats.lock().unwrap();
+                        st.streaming = false;
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    let cur_cfg = state.snapshot_config();
+                    if stream_active {
+                        if let Some(last) = last_packet_at {
+                            if last.elapsed() >= Duration::from_secs(cur_cfg.idle_timeout_s as u64) {
+                                eprintln!("[vban-receiver] idle timeout, releasing music.pcm stream");
+                                let _ = host.music_pcm("", false, false, 100).await;
+                                stream_active = false;
+                                first_chunk = true;
+                                pcm_buf.clear();
+                                state.stats.lock().unwrap().streaming = false;
+                            }
+                        }
+                    }
+                }
+                recv = socket.recv_from(&mut buf) => {
+                    let (len, src) = match recv {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            state.stats.lock().unwrap().last_error = format!("UDP recv: {err}");
+                            continue;
+                        }
+                    };
+                    let cur_cfg = state.snapshot_config();
+                    if let Some(allowed) = cur_cfg.allowed_ip {
+                        if src.ip() != allowed {
+                            state.stats.lock().unwrap().packets_dropped += 1;
+                            continue;
+                        }
+                    }
+                    let Some(pkt) = parse_packet(&buf[..len]) else {
+                        state.stats.lock().unwrap().packets_dropped += 1;
+                        continue;
+                    };
+                    if !cur_cfg.stream_name.is_empty() && pkt.header.stream_name != cur_cfg.stream_name {
+                        state.stats.lock().unwrap().packets_dropped += 1;
+                        continue;
+                    }
+
+                    last_packet_at = Some(Instant::now());
+                    {
+                        let mut st = state.stats.lock().unwrap();
+                        st.packets_rx += 1;
+                        st.bytes_rx += len as u64;
+                        if let Some(prev) = st.last_frame_counter {
+                            let expected = prev.wrapping_add(1);
+                            if pkt.header.frame_counter > expected {
+                                st.packets_dropped += (pkt.header.frame_counter - expected) as u64;
+                            }
+                        }
+                        st.last_frame_counter = Some(pkt.header.frame_counter);
+                        st.last_stream = pkt.header.stream_name.clone();
+                        st.last_sender = src.ip().to_string();
+                        st.last_sample_rate = pkt.header.sample_rate;
+                        st.last_channels = pkt.header.channels;
+                        st.last_error.clear();
+                    }
+
+                    let pcm = decode_to_pcm16_stereo_48k(
+                        &pkt,
+                        cur_cfg.effective_gain_pct(),
+                        cur_cfg.auto_resample,
+                        cur_cfg.mono_to_stereo,
+                    );
+                    if pcm.is_empty() {
+                        continue;
+                    }
+                    pcm_buf.extend_from_slice(&pcm);
+
+                    let prebuffer_bytes = (cur_cfg.jitter_ms as usize)
+                        .saturating_mul(BYTES_PER_MS_48K_STEREO)
+                        .min(MAX_PCM_CHUNK_BYTES);
+                    let threshold = if !stream_active {
+                        prebuffer_bytes.max(PREFERRED_CHUNK_BYTES)
+                    } else {
+                        PREFERRED_CHUNK_BYTES
+                    };
+
+                    while pcm_buf.len() >= threshold || pcm_buf.len() >= MAX_PCM_CHUNK_BYTES {
+                        let send_len = (pcm_buf.len().min(MAX_PCM_CHUNK_BYTES)) & !3;
+                        if send_len == 0 {
+                            break;
+                        }
+                        let chunk: Vec<u8> = pcm_buf.drain(..send_len).collect();
+                        let encoded = BASE64.encode(&chunk);
+                        let independent_volume = cur_cfg.volume_mode == VolumeMode::Vban;
+                        match host.music_pcm(&encoded, first_chunk, independent_volume, 100).await {
+                            Ok(_) => {
+                                stream_active = true;
+                                first_chunk = false;
+                                let mut st = state.stats.lock().unwrap();
+                                st.streaming = true;
+                                st.chunks_sent += 1;
+                            }
+                            Err(err) => {
+                                let mut st = state.stats.lock().unwrap();
+                                st.last_error = format!("music.pcm: {err}");
+                                st.streaming = false;
+                                stream_active = false;
+                                first_chunk = true;
+                                pcm_buf.clear();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

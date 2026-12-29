@@ -1,0 +1,122 @@
+{
+  "id": "vban-receiver",
+  "name": "VBAN Приёмник",
+  "version": "0.1.0",
+  "api": 2,
+  "kind": "rust",
+  "main": "vban-receiver",
+  "min_core": "0.11.3",
+  "arch": "arm64",
+  "icon": "icon.svg",
+  "category": "media",
+  "provides": ["music", "commands"],
+  "permissions": ["music.pcm", "music.volume", "commands"],
+  "types": ["widget"],
+  "settings": [
+    {
+      "key": "enabled",
+      "label": "Включить приёмник VBAN",
+      "type": "bool",
+      "section": "Приёмник",
+      "default": true,
+      "hint": "Принимать входящие UDP-пакеты VBAN и выводить звук на станцию"
+    },
+    {
+      "key": "listen_port",
+      "label": "UDP-порт",
+      "type": "number",
+      "section": "Приёмник",
+      "min": 1024,
+      "max": 65535,
+      "default": 6980,
+      "hint": "Стандартный порт VBAN: 6980"
+    },
+    {
+      "key": "stream_name",
+      "label": "Имя потока",
+      "type": "text",
+      "section": "Приёмник",
+      "default": "Stream1",
+      "hint": "До 16 ASCII-символов. Оставьте пустым, чтобы принимать любой поток"
+    },
+    {
+      "key": "allowed_ip",
+      "label": "Разрешённый IP отправителя",
+      "type": "text",
+      "section": "Приёмник",
+      "default": "",
+      "hint": "Например, 192.168.2.50. Оставьте пустым, чтобы принимать с любого адреса"
+    },
+    {
+      "key": "volume_mode",
+      "label": "Управление громкостью",
+      "type": "select",
+      "section": "Аудио",
+      "default": "station",
+      "options": [
+        { "value": "station", "label": "Громкость станции" },
+        { "value": "vban", "label": "Задавать через VBAN" }
+      ],
+      "hint": "«Громкость станции» передаёт сигнал без изменения (100%); «Задавать через VBAN» применяет ползунок усиления ниже"
+    },
+    {
+      "key": "gain",
+      "label": "Усиление VBAN",
+      "type": "range",
+      "section": "Аудио",
+      "min": 0,
+      "max": 150,
+      "step": 5,
+      "unit": "%",
+      "default": 100,
+      "hint": "Применяется, когда выбран режим «Задавать через VBAN»"
+    },
+    {
+      "key": "jitter_ms",
+      "label": "Буфер сглаживания",
+      "type": "range",
+      "section": "Аудио",
+      "min": 10,
+      "max": 200,
+      "step": 5,
+      "unit": "ms",
+      "default": 40,
+      "hint": "Накопление PCM перед началом воспроизведения для сглаживания потерь и джиттера"
+    },
+    {
+      "key": "idle_timeout_s",
+      "label": "Тайм-аут тишины",
+      "type": "number",
+      "section": "Аудио",
+      "min": 1,
+      "max": 30,
+      "default": 3,
+      "hint": "Через сколько секунд без пакетов освободить аудио-канал станции"
+    },
+    {
+      "key": "auto_resample",
+      "label": "Авторесемплинг в 48 kHz",
+      "type": "bool",
+      "section": "Совместимость",
+      "default": true,
+      "hint": "Преобразовывать входящие потоки (например, 44.1 kHz) в 48 kHz для music.pcm"
+    },
+    {
+      "key": "mono_to_stereo",
+      "label": "Моно в стерео",
+      "type": "bool",
+      "section": "Совместимость",
+      "default": true,
+      "hint": "Дублировать моно-канал в оба канала (L/R)"
+    }
+  ],
+  "widgets": [
+    {
+      "id": "status",
+      "title": "VBAN Приёмник",
+      "description": "Состояние приёма, активный поток и статистика пакетов",
+      "default_size": "md",
+      "refresh_s": 5
+    }
+  ]
+}
