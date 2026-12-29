@@ -18,7 +18,7 @@ Rust `api: 2` (`min_core: 0.11.3`) plugin that receives VBAN Audio UDP packets a
 | Key | Type | Default | Section |
 | --- | --- | --- | --- |
 | `enabled` | `bool` | `true` | Приёмник |
-| `listen_port` | `number` (`1024..65535`) | `6980` | Приёмник |
+| `listen_port` | `text` (`1024..65535`) | `"6980"` | Приёмник |
 | `stream_name` | `text` (max 16 chars) | `"Stream1"` | Приёмник |
 | `allowed_ip` | `text` | `""` | Приёмник |
 | `volume_mode` | `select` (`station` / `vban`) | `"station"` | Аудио |

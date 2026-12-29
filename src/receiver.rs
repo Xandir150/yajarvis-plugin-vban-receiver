@@ -6,11 +6,131 @@ use crate::{
     vban::{decode_to_pcm16_stereo_48k, parse_packet, TARGET_SAMPLE_RATE},
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use serde_json::Value;
 use std::{
+    process::Stdio,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{net::UdpSocket, sync::watch};
+use tokio::{
+    io::AsyncWriteExt,
+    net::UdpSocket,
+    process::{Child, ChildStdin, Command},
+    sync::watch,
+};
+
+const APLAY_BIN: &str = "/usr/bin/aplay";
+
+struct AlsaPlayer {
+    device: Option<String>,
+    child: Option<Child>,
+    stdin: Option<ChildStdin>,
+}
+
+impl AlsaPlayer {
+    fn new() -> Self {
+        Self {
+            device: None,
+            child: None,
+            stdin: None,
+        }
+    }
+
+    fn ensure_started(&mut self, device: Option<&str>) -> Result<&mut ChildStdin, String> {
+        let exited = self
+            .child
+            .as_mut()
+            .and_then(|c| c.try_wait().ok())
+            .flatten()
+            .is_some();
+        if self.stdin.is_none() || exited || self.device.as_deref() != device {
+            self.stop_sync();
+            let mut cmd = Command::new(APLAY_BIN);
+            cmd.arg("-q")
+                .arg("-f")
+                .arg("S16_LE")
+                .arg("-r")
+                .arg(TARGET_SAMPLE_RATE.to_string())
+                .arg("-c")
+                .arg("2")
+                .arg("-t")
+                .arg("raw");
+            if let Some(dev) = device.filter(|d| !d.is_empty()) {
+                cmd.arg("-D").arg(dev);
+            }
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::inherit())
+                .kill_on_drop(true);
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("aplay spawn failed ({APLAY_BIN}): {e}"))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| "aplay stdin unavailable".to_string())?;
+            eprintln!(
+                "[vban-receiver] started {APLAY_BIN} (device: {})",
+                device.unwrap_or("default")
+            );
+            self.device = device.map(str::to_owned);
+            self.child = Some(child);
+            self.stdin = Some(stdin);
+        }
+        Ok(self.stdin.as_mut().unwrap())
+    }
+
+    async fn write_pcm(&mut self, device: Option<&str>, pcm: &[u8]) -> Result<(), String> {
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        let stdin = self.ensure_started(device)?;
+        if let Err(err) = stdin.write_all(pcm).await {
+            self.stop().await;
+            return Err(format!("aplay write failed: {err}"));
+        }
+        Ok(())
+    }
+
+    fn stop_sync(&mut self) {
+        self.stdin = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+        self.device = None;
+    }
+
+    async fn stop(&mut self) {
+        self.stdin = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+        }
+        self.device = None;
+    }
+}
+
+impl Drop for AlsaPlayer {
+    fn drop(&mut self) {
+        self.stop_sync();
+    }
+}
+
+/// Decides what raw PCM16 bytes should be sent to local `aplay` from a `music.pcm` response.
+/// - `active: true` and non-empty `pcm` -> decoded processed PCM from core (EQ / multiroom).
+/// - `active: true` and empty `pcm` -> `None` (core plays via Bluetooth mixer).
+/// - `active: false` / missing / null -> original `source` chunk.
+fn select_output_pcm(resp: &Value, source: &[u8]) -> Option<Vec<u8>> {
+    if resp["active"] == true {
+        let b64 = resp["pcm"].as_str().unwrap_or("");
+        if b64.is_empty() {
+            None
+        } else {
+            BASE64.decode(b64).ok()
+        }
+    } else {
+        Some(source.to_vec())
+    }
+}
 
 /// 23_040 raw bytes * 4 / 3 = 30_720 Base64 chars (YaJarvis `music.pcm` limit).
 const MAX_PCM_CHUNK_BYTES: usize = 23_040;
@@ -132,6 +252,7 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
 
         let mut buf = vec![0u8; 2048];
         let mut pcm_buf = Vec::<u8>::with_capacity(MAX_PCM_CHUNK_BYTES);
+        let mut player = AlsaPlayer::new();
         let mut stream_active = false;
         let mut first_chunk = true;
         let mut last_packet_at: Option<Instant> = None;
@@ -144,6 +265,7 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                         if stream_active {
                             let _ = host.music_pcm("", false, false, 100).await;
                         }
+                        player.stop().await;
                         return;
                     }
                     let next_cfg = state.snapshot_config();
@@ -151,6 +273,7 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                         if stream_active {
                             let _ = host.music_pcm("", false, false, 100).await;
                         }
+                        player.stop().await;
                         let mut st = state.stats.lock().unwrap();
                         st.streaming = false;
                         break;
@@ -162,7 +285,13 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                         if let Some(last) = last_packet_at {
                             if last.elapsed() >= Duration::from_secs(cur_cfg.idle_timeout_s as u64) {
                                 eprintln!("[vban-receiver] idle timeout, releasing music.pcm stream");
-                                let _ = host.music_pcm("", false, false, 100).await;
+                                if let Ok(resp) = host.music_pcm("", false, false, 100).await {
+                                    if let Some(tail) = select_output_pcm(&resp, &[]) {
+                                        let dev = resp["device"].as_str();
+                                        let _ = player.write_pcm(dev, &tail).await;
+                                    }
+                                }
+                                player.stop().await;
                                 stream_active = false;
                                 first_chunk = true;
                                 pcm_buf.clear();
@@ -243,7 +372,14 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                         let encoded = BASE64.encode(&chunk);
                         let independent_volume = cur_cfg.volume_mode == VolumeMode::Vban;
                         match host.music_pcm(&encoded, first_chunk, independent_volume, 100).await {
-                            Ok(_) => {
+                            Ok(resp) => {
+                                if let Some(out_pcm) = select_output_pcm(&resp, &chunk) {
+                                    let dev = resp["device"].as_str();
+                                    if let Err(err) = player.write_pcm(dev, &out_pcm).await {
+                                        let mut st = state.stats.lock().unwrap();
+                                        st.last_error = err;
+                                    }
+                                }
                                 stream_active = true;
                                 first_chunk = false;
                                 let mut st = state.stats.lock().unwrap();
@@ -251,6 +387,7 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                                 st.chunks_sent += 1;
                             }
                             Err(err) => {
+                                player.stop().await;
                                 let mut st = state.stats.lock().unwrap();
                                 st.last_error = format!("music.pcm: {err}");
                                 st.streaming = false;
@@ -264,5 +401,28 @@ pub async fn run_loop(state: Arc<ReceiverState>, host: HostLink) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn select_output_pcm_handles_core_routing_modes() {
+        let src = vec![1u8, 2, 3, 4];
+        // active: false / null -> source PCM
+        assert_eq!(select_output_pcm(&json!({"active": false}), &src), Some(src.clone()));
+        assert_eq!(select_output_pcm(&Value::Null, &src), Some(src.clone()));
+        // active: true + empty pcm -> Bluetooth mixer handles output
+        assert_eq!(select_output_pcm(&json!({"active": true, "pcm": ""}), &src), None);
+        // active: true + non-empty pcm -> play processed PCM from core
+        let processed = vec![9u8, 8, 7, 6];
+        let b64 = BASE64.encode(&processed);
+        assert_eq!(
+            select_output_pcm(&json!({"active": true, "pcm": b64}), &src),
+            Some(processed)
+        );
     }
 }

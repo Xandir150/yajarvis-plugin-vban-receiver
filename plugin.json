@@ -1,7 +1,7 @@
 {
   "id": "vban-receiver",
   "name": "VBAN Приёмник",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "api": 2,
   "kind": "rust",
   "main": "vban-receiver",
@@ -24,12 +24,10 @@
     {
       "key": "listen_port",
       "label": "UDP-порт",
-      "type": "number",
+      "type": "text",
       "section": "Приёмник",
-      "min": 1024,
-      "max": 65535,
-      "default": 6980,
-      "hint": "Стандартный порт VBAN: 6980"
+      "default": "6980",
+      "hint": "Стандартный порт VBAN: 6980 (1024–65535)"
     },
     {
       "key": "stream_name",
@@ -53,10 +51,11 @@
       "type": "select",
       "section": "Аудио",
       "default": "station",
-      "options": [
-        { "value": "station", "label": "Громкость станции" },
-        { "value": "vban", "label": "Задавать через VBAN" }
-      ],
+      "options": ["station", "vban"],
+      "option_labels": {
+        "station": "Громкость станции",
+        "vban": "Задавать через VBAN"
+      },
       "hint": "«Громкость станции» передаёт сигнал без изменения (100%); «Задавать через VBAN» применяет ползунок усиления ниже"
     },
     {
