@@ -11,7 +11,7 @@ $Stage = Join-Path $Dist "stage-$Arch"
 
 $Target = switch ($Arch) {
     "arm64" { "aarch64-unknown-linux-musl" }
-    "armv7" { "armv7-unknown-linux-musleabihf" }
+    "armv7" { "armv7-unknown-linux-gnueabihf" }
 }
 
 if (-not $SkipBuild) {

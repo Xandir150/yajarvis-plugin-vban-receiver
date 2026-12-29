@@ -101,10 +101,12 @@ pub fn parse_packet(buf: &[u8]) -> Option<VbanPacket<'_>> {
     })
 }
 
-/// Decodes a VBAN audio packet to stereo PCM16 LE at 48 kHz (4 bytes per output frame).
+/// Decodes a VBAN audio packet to stereo PCM16 LE at `target_rate` (4 bytes per output frame).
 /// Output byte length is always a multiple of 4.
-pub fn decode_to_pcm16_stereo_48k(
+/// When `target_rate == hdr.sample_rate`, performs zero resampling (native passthrough).
+pub fn decode_to_pcm16_stereo(
     pkt: &VbanPacket<'_>,
+    target_rate: u32,
     gain_pct: u16,
     auto_resample: bool,
     mono_to_stereo: bool,
@@ -134,13 +136,13 @@ pub fn decode_to_pcm16_stereo_48k(
         stereo_in.push(r);
     }
 
-    // Step 2: optional linear resample to 48 kHz.
-    let resampled = if auto_resample && hdr.sample_rate != TARGET_SAMPLE_RATE && frames_in > 0 {
-        let out_frames = ((frames_in as u64) * (TARGET_SAMPLE_RATE as u64)
+    // Step 2: optional linear resample to target_rate.
+    let resampled = if auto_resample && hdr.sample_rate != target_rate && frames_in > 0 {
+        let out_frames = ((frames_in as u64) * (target_rate as u64)
             + (hdr.sample_rate as u64 / 2))
             / (hdr.sample_rate as u64);
         let out_frames = out_frames.max(1) as usize;
-        let ratio = (hdr.sample_rate as f64) / (TARGET_SAMPLE_RATE as f64);
+        let ratio = (hdr.sample_rate as f64) / (target_rate as f64);
         let mut out = Vec::with_capacity(out_frames * 2);
         for n in 0..out_frames {
             let pos = (n as f64) * ratio;
@@ -166,6 +168,16 @@ pub fn decode_to_pcm16_stereo_48k(
         pcm.extend_from_slice(&i16_val.to_le_bytes());
     }
     pcm
+}
+
+/// Decodes a VBAN audio packet to stereo PCM16 LE at 48 kHz (used for `music.pcm` core routing).
+pub fn decode_to_pcm16_stereo_48k(
+    pkt: &VbanPacket<'_>,
+    gain_pct: u16,
+    auto_resample: bool,
+    mono_to_stereo: bool,
+) -> Vec<u8> {
+    decode_to_pcm16_stereo(pkt, TARGET_SAMPLE_RATE, gain_pct, auto_resample, mono_to_stereo)
 }
 
 /// Seamless 2x linear upsampler from stereo PCM16 LE 48 kHz to 96 kHz.

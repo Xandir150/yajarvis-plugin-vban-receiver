@@ -7,9 +7,10 @@ Rust `api: 2` (`min_core: 0.11.3`) plugin that receives VBAN Audio UDP packets a
 - `plugin.json` — manifest, web settings card (`settings`), dashboard widget (`widgets`).
 - `icon.svg` — monochrome outline icon (`viewBox="0 0 24 24"`).
 - `src/rpc.rs` — bidirectional JSON-over-stdio RPC (`u32 LE` length prefix, protocol `2`, up to 24 concurrent calls).
-- `src/vban.rs` — VBAN 28-byte header parser, PCM decoding (`BYTE8`, `INT16`, `INT24`, `INT32`, `FLOAT32`), optional linear resample to 48 kHz, mono-to-stereo, gain scaling.
+- `src/vban.rs` — VBAN 28-byte header parser, PCM decoding (`BYTE8`, `INT16`, `INT24`, `INT32`, `FLOAT32`), native-rate passthrough (no double 96→48→96 kHz resample), seamless 2× 48→96 kHz upsampler, mono-to-stereo, gain scaling.
+- `src/alsa_out.rs` — in-process `libasound.so.2` (`dlopen`, zero subprocess/pipe, `start_threshold=1`, guaranteed `snd_pcm_close`) with `/usr/bin/aplay` fallback (`F_SETPIPE_SZ(4096)`, `-R 1`, graceful `SIGINT`).
 - `src/config.rs` — typed config mapped from web panel `settings`.
-- `src/receiver.rs` — async UDP receiver, jitter prebuffer, `music.pcm` chunking (<= 23 040 bytes / 30 720 Base64 chars), idle timeout release.
+- `src/receiver.rs` — decoupled UDP ingress (`SO_RCVBUF=32 KB`, `4128 B` recv buffer, stale packet drain) + dedicated ALSA output thread, `DirectLocal` zero-RPC path (`mixer` 4ch 96 kHz bypasses `softvol` in `vban` mode) + automatic `CoreRouted` fallback (`music.pcm`) when EQ/multiroom/BT is active.
 - `src/main.rs` — plugin handlers (`configure`, `command`, `panel.widget.render`, `panel.widget.action`, `music`, `stop`).
 - `scripts/package.ps1` — builds target binary, writes arch-matched `plugin.json`, creates `dist/jarvis-plugin-<arch>.zip`, updates `dist/SHA256SUMS`.
 

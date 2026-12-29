@@ -1,5 +1,6 @@
 //! YaJarvis VBAN Receiver plugin (protocol v2).
 
+mod alsa_out;
 mod config;
 mod receiver;
 mod rpc;
@@ -188,6 +189,7 @@ impl Plugin for VbanPlugin {
                 "music" => {
                     let op = params["op"].as_str().unwrap_or("");
                     if op == "stop" || op == "pause" {
+                        self.state.trigger_stop_stream();
                         let _ = self.host.music_pcm("", false, false, 100).await;
                         self.state.stats.lock().unwrap().streaming = false;
                     }
